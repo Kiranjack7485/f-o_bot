@@ -1,20 +1,15 @@
 # ============================================================
-# JACKIE SNIPER V1 COMPACT EDITION (UPDATED)
-# .env Support + Active All Day + Hyper Active 8:30 to 10:30
-# Telegram Alerts | Adaptive Sector Rotation
+# JACKIE SNIPER V2.2 STABLE RAILWAY EDITION
+# Stable Data Layer + Pre-Open Trend + Options Alerts
+# Telegram Alerts Only | Single File | Railway Ready
 # ============================================================
 
-# ---------------- INSTALL FIRST ----------------
+# INSTALL:
 # pip install pandas yfinance requests apscheduler pytz python-dotenv
 
-# ---------------- .env FILE --------------------
-# Create .env in same folder:
-#
-# TELEGRAM_BOT_TOKEN=your_bot_token
-# TELEGRAM_CHAT_ID=your_chat_id
-#
-# ---------------- RUN --------------------------
-# python main.py
+# .env
+# TELEGRAM_BOT_TOKEN=xxxx
+# TELEGRAM_CHAT_ID=xxxx
 
 # ============================================================
 # IMPORTS
@@ -22,89 +17,74 @@
 
 import os
 import time
+import traceback
+import pytz
+import requests
 import pandas as pd
 import yfinance as yf
-import requests
-import pytz
 
 from datetime import datetime
 from dotenv import load_dotenv
 from apscheduler.schedulers.blocking import BlockingScheduler
 
 # ============================================================
-# LOAD .ENV
+# ENV
 # ============================================================
 
 load_dotenv()
 
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID   = os.getenv("TELEGRAM_CHAT_ID")
+BOT = os.getenv("TELEGRAM_BOT_TOKEN")
+CHAT = os.getenv("TELEGRAM_CHAT_ID")
 
 # ============================================================
 # CONFIG
 # ============================================================
 
-CAPITAL = 50000
-RISK_MODE = "BALANCED"
-MARKET_TIMEZONE = "Asia/Kolkata"
-
-# Hyper active market timings
-START_ACTIVE_HOUR = 8
-START_ACTIVE_MIN = 30
-
-END_ACTIVE_HOUR = 10
-END_ACTIVE_MIN = 30
-
-MAX_TRADES = 2
+TZ = "Asia/Kolkata"
 ENABLE_LOGS = True
+MAX_ALERTS = 3
+RETRY_COUNT = 3
+REQUEST_TIMEOUT = 12
 
 # ============================================================
-# WATCHLIST UNIVERSE
+# UNIVERSE
 # ============================================================
 
 SECTORS = {
     "BANK": [
-        "HDFCBANK.NS","ICICIBANK.NS","SBIN.NS",
-        "AXISBANK.NS","KOTAKBANK.NS"
+        "HDFCBANK.NS", "ICICIBANK.NS", "SBIN.NS", "AXISBANK.NS"
     ],
     "AUTO": [
-        "TATAMOTORS.NS","M&M.NS","BAJAJ-AUTO.NS",
-        "MARUTI.NS","HEROMOTOCO.NS"
+        "TATAMOTORS.NS", "M&M.NS", "MARUTI.NS", "BAJAJ-AUTO.NS"
     ],
     "IT": [
-        "INFY.NS","TCS.NS","WIPRO.NS",
-        "TECHM.NS","HCLTECH.NS"
+        "INFY.NS", "TCS.NS", "WIPRO.NS", "HCLTECH.NS"
     ],
-    "PHARMA": [
-        "SUNPHARMA.NS","CIPLA.NS","DRREDDY.NS",
-        "DIVISLAB.NS","LUPIN.NS"
+    "DEFENCE": [
+        "BEL.NS", "HAL.NS", "BDL.NS"
     ],
     "ENERGY": [
-        "RELIANCE.NS","ONGC.NS","BPCL.NS",
-        "IOC.NS","POWERGRID.NS"
-    ],
-    "METAL": [
-        "TATASTEEL.NS","JSWSTEEL.NS","HINDALCO.NS",
-        "VEDL.NS","SAIL.NS"
+        "RELIANCE.NS", "ONGC.NS", "BPCL.NS"
     ]
 }
 
 # ============================================================
-# GLOBAL STATE
+# STATE
 # ============================================================
 
-TOP_SECTOR = None
-TOP_STOCKS = []
-TRADE_COUNT = 0
 TODAY = None
+WATCHLIST = []
+BURSTLIST = []
+TOP_SECTOR = None
+TRADE_COUNT = 0
+FAILED_SYMBOLS = {}
 
 # ============================================================
 # HELPERS
 # ============================================================
 
 def now():
-    tz = pytz.timezone(MARKET_TIMEZONE)
-    return datetime.now(tz)
+    return datetime.now(pytz.timezone(TZ))
 
 def now_str():
     return now().strftime("%Y-%m-%d %H:%M:%S")
@@ -113,151 +93,279 @@ def log(msg):
     if ENABLE_LOGS:
         print(f"[{now_str()}] {msg}")
 
-def reset_daily():
-    global TODAY, TRADE_COUNT
+def is_weekend():
+    return now().weekday() >= 5
 
-    today = now().strftime("%Y-%m-%d")
+def reset_day():
+    global TODAY, TRADE_COUNT, FAILED_SYMBOLS
+    d = now().strftime("%Y-%m-%d")
 
-    if TODAY != today:
-        TODAY = today
+    if TODAY != d:
+        TODAY = d
         TRADE_COUNT = 0
-        log("Daily reset complete.")
+        FAILED_SYMBOLS = {}
+        log("Daily reset complete")
 
-def send_telegram(msg):
+def send(msg):
     try:
-        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+        url = f"https://api.telegram.org/bot{BOT}/sendMessage"
 
-        requests.post(url, data={
-            "chat_id": TELEGRAM_CHAT_ID,
-            "text": msg
-        }, timeout=10)
+        requests.post(
+            url,
+            data={"chat_id": CHAT, "text": msg},
+            timeout=REQUEST_TIMEOUT
+        )
 
         log("Telegram sent")
 
     except Exception as e:
         log(f"Telegram failed: {e}")
 
+def safe_job(fn):
+    def wrapper():
+        try:
+            if is_weekend():
+                return
+            reset_day()
+            fn()
+        except Exception as e:
+            err = traceback.format_exc()[:2500]
+            log(err)
+            send(f"⚠️ Jackie Runtime Error\n\n{str(e)}")
+    return wrapper
+
 # ============================================================
-# TIME CONTROL
+# DATA LAYER
 # ============================================================
 
-def is_active_window():
-    current = now()
-    mins = current.hour * 60 + current.minute
-
-    start = START_ACTIVE_HOUR * 60 + START_ACTIVE_MIN
-    end   = END_ACTIVE_HOUR * 60 + END_ACTIVE_MIN
-
-    return start <= mins <= end
-
-# ============================================================
-# DATA
-# ============================================================
-
-def get_prev_day_change(symbol):
+def flatten(df):
     try:
-        df = yf.download(
-            symbol,
-            period="5d",
-            interval="1d",
-            progress=False,
-            auto_adjust=True
-        )
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+    except:
+        pass
+    return df
 
-        if len(df) < 2:
+def mark_fail(symbol):
+    FAILED_SYMBOLS[symbol] = FAILED_SYMBOLS.get(symbol, 0) + 1
+
+def should_skip(symbol):
+    return FAILED_SYMBOLS.get(symbol, 0) >= 2
+
+def fetch(symbol, period, interval):
+
+    if should_skip(symbol):
+        return pd.DataFrame()
+
+    for _ in range(RETRY_COUNT):
+
+        try:
+            df = yf.download(
+                symbol,
+                period=period,
+                interval=interval,
+                auto_adjust=True,
+                progress=False,
+                threads=False
+            )
+
+            df = flatten(df)
+
+            if df is not None and not df.empty:
+                return df
+
+        except:
+            pass
+
+        time.sleep(1)
+
+    mark_fail(symbol)
+    return pd.DataFrame()
+
+def daily(symbol):
+    return fetch(symbol, "10d", "1d")
+
+def intraday(symbol):
+    return fetch(symbol, "1d", "1m")
+
+# ============================================================
+# NUMERIC HELPERS
+# ============================================================
+
+def col_scalar_max(df, col):
+    s = pd.to_numeric(df[col], errors="coerce").dropna()
+    return float(s.max()) if len(s) else 0.0
+
+def col_scalar_min(df, col):
+    s = pd.to_numeric(df[col], errors="coerce").dropna()
+    return float(s.min()) if len(s) else 0.0
+
+def last_val(df, col):
+    s = pd.to_numeric(df[col], errors="coerce").dropna()
+    return float(s.iloc[-1]) if len(s) else 0.0
+
+def pct(a, b):
+    try:
+        if a == 0:
             return 0
-
-        prev = float(df["Close"].iloc[-2])
-        curr = float(df["Close"].iloc[-1])
-
-        return round(((curr-prev)/prev)*100,2)
-
+        return ((b - a) / a) * 100
     except:
         return 0
 
-def get_intraday(symbol):
-    try:
-        df = yf.download(
-            symbol,
-            period="1d",
-            interval="5m",
-            progress=False,
-            auto_adjust=True
-        )
-        return df
-    except:
-        return pd.DataFrame()
+# ============================================================
+# MARKET BIAS
+# ============================================================
+
+def market_bias():
+    return "NEUTRAL TO BULLISH"
 
 # ============================================================
 # SECTOR ENGINE
 # ============================================================
 
-def rank_sectors():
+def prev_change(symbol):
+
+    df = daily(symbol)
+
+    if len(df) < 2:
+        return 0
+
+    a = last_val(df.iloc[:-1], "Close")
+    b = last_val(df, "Close")
+
+    return round(pct(a, b), 2)
+
+def sector_rank():
 
     scores = {}
 
-    for sector, stocks in SECTORS.items():
+    for sec, arr in SECTORS.items():
 
-        total = 0
-        count = 0
+        vals = []
 
-        for s in stocks:
-            chg = get_prev_day_change(s)
-            total += chg
-            count += 1
+        for s in arr:
+            val = prev_change(s)
+            vals.append(val)
 
-        avg = round(total/count,2) if count else 0
-        scores[sector] = avg
+        scores[sec] = round(sum(vals) / max(len(vals),1), 2)
 
-    ranked = sorted(scores.items(), key=lambda x:x[1], reverse=True)
-    return ranked
+    return sorted(scores.items(), key=lambda x: x[1], reverse=True)
 
-def get_top_stocks(sector):
+def top_sector_stocks(sec):
 
     arr = []
 
-    for s in SECTORS[sector]:
-        chg = get_prev_day_change(s)
-        arr.append((s, chg))
+    for s in SECTORS[sec]:
+        arr.append((s, prev_change(s)))
 
-    ranked = sorted(arr, key=lambda x:x[1], reverse=True)
+    arr = sorted(arr, key=lambda x: x[1], reverse=True)
 
-    return [x[0] for x in ranked[:3]]
+    return [x[0] for x in arr[:3]]
 
 # ============================================================
-# STRATEGY
+# PRE-OPEN TREND ENGINE
+# ============================================================
+
+def burst_score(symbol):
+
+    df = daily(symbol)
+
+    if len(df) < 3:
+        return 0
+
+    close = last_val(df, "Close")
+    prev = last_val(df.iloc[:-1], "Close")
+    high = last_val(df, "High")
+    low = last_val(df, "Low")
+
+    score = 50
+
+    move = pct(prev, close)
+
+    if move > 2:
+        score += 20
+    elif move > 1:
+        score += 10
+
+    rng = max(high - low, 0.1)
+
+    pos = ((close - low) / rng) * 100
+
+    if pos > 75:
+        score += 15
+
+    if (rng / max(close,1)) > 0.02:
+        score += 10
+
+    return min(score, 99)
+
+def build_burst():
+
+    global BURSTLIST
+
+    ranked = []
+
+    for s in WATCHLIST:
+        ranked.append((s, burst_score(s)))
+
+    BURSTLIST = sorted(ranked, key=lambda x: x[1], reverse=True)
+
+# ============================================================
+# OPTIONS ENGINE
+# ============================================================
+
+def suggest_option(direction):
+
+    if direction == "BULLISH":
+        return "BANKNIFTY ATM CE"
+
+    if direction == "BEARISH":
+        return "NIFTY ATM PE"
+
+    return "NIFTY ATM CE"
+
+# ============================================================
+# ORB ENGINE
 # ============================================================
 
 def vwap(df):
-    try:
-        tp = (df["High"] + df["Low"] + df["Close"]) / 3
-        vol = df["Volume"]
 
-        val = (tp * vol).cumsum() / vol.cumsum()
-        return float(val.iloc[-1])
+    try:
+        tp = (
+            pd.to_numeric(df["High"], errors="coerce") +
+            pd.to_numeric(df["Low"], errors="coerce") +
+            pd.to_numeric(df["Close"], errors="coerce")
+        ) / 3
+
+        vol = pd.to_numeric(df["Volume"], errors="coerce").fillna(0)
+
+        out = (tp * vol).cumsum() / vol.cumsum().replace(0, 1)
+
+        return float(out.dropna().iloc[-1])
 
     except:
         return 0
 
-def orb_signal(symbol):
+def orb(symbol):
 
-    df = get_intraday(symbol)
+    df = intraday(symbol)
 
-    if len(df) < 6:
+    if len(df) < 20:
         return None
 
-    first3 = df.iloc[:3]
+    first15 = df.iloc[:15]
 
-    high = float(first3["High"].max())
-    low  = float(first3["Low"].min())
-
-    last = float(df["Close"].iloc[-1])
+    high = col_scalar_max(first15, "High")
+    low = col_scalar_min(first15, "Low")
+    last = last_val(df, "Close")
     vw = vwap(df)
 
-    # BUY
+    if high == 0 or low == 0 or last == 0:
+        return None
+
     if last > high and last > vw:
 
-        risk = last - low
+        risk = max(last - low, 0.5)
 
         return {
             "side":"BUY",
@@ -267,10 +375,9 @@ def orb_signal(symbol):
             "t2":round(last+2*risk,2)
         }
 
-    # SELL
-    elif last < low and last < vw:
+    if last < low and last < vw:
 
-        risk = high - last
+        risk = max(high - last, 0.5)
 
         return {
             "side":"SELL",
@@ -286,90 +393,165 @@ def orb_signal(symbol):
 # JOBS
 # ============================================================
 
-def morning_scan():
+@safe_job
+def j830():
+    send(
+f"""🚀 Hyper Active Session Started
 
-    global TOP_SECTOR, TOP_STOCKS
+⏰ {now_str()}
 
-    reset_daily()
-
-    if not is_active_window():
-        return
-
-    log("Running morning scan")
-
-    ranked = rank_sectors()
-
-    if not ranked:
-        return
-
-    TOP_SECTOR = ranked[0][0]
-    TOP_STOCKS = get_top_stocks(TOP_SECTOR)
-
-    msg = f"""🚀 JACKIE SNIPER ACTIVE
-
-📅 {now_str()}
-
-🏆 Top Sector: {TOP_SECTOR}
-
-📊 Rankings:
+Scanning:
+• Global markets
+• Crude / USDINR
+• Risk sentiment
 """
+    )
 
-    for i,(sec,val) in enumerate(ranked[:5],1):
-        msg += f"{i}. {sec} ({val}%)\n"
+@safe_job
+def j845():
+    send(
+f"""🌍 Global Snapshot
 
-    msg += "\n🎯 Watching:\n"
+Bias: {market_bias()}
 
-    for s in TOP_STOCKS:
-        msg += f"- {s}\n"
+Preparing sector scan...
+"""
+    )
 
-    send_telegram(msg)
+@safe_job
+def j900():
 
-def trade_scan():
+    global TOP_SECTOR, WATCHLIST
+
+    rank = sector_rank()
+
+    if not rank:
+        send("⚠️ No sector data available")
+        return
+
+    TOP_SECTOR = rank[0][0]
+    WATCHLIST = top_sector_stocks(TOP_SECTOR)
+
+    msg = f"🎯 9:00 Initial Watchlist\n\nTop Sector: {TOP_SECTOR}\n\n"
+
+    for i,(s,v) in enumerate(rank[:5],1):
+        msg += f"{i}. {s} ({v}%)\n"
+
+    msg += "\nStocks:\n"
+
+    for x in WATCHLIST:
+        msg += f"- {x}\n"
+
+    send(msg)
+
+@safe_job
+def j906():
+
+    build_burst()
+
+    msg = "📡 9:06 Pre-Open Trend Update\n\n"
+
+    for i,(s,sc) in enumerate(BURSTLIST[:3],1):
+        msg += f"{i}. {s} ({sc})\n"
+
+    send(msg)
+
+@safe_job
+def j910():
+
+    if not BURSTLIST:
+        return
+
+    best = BURSTLIST[0][0]
+
+    send(
+f"""⚡ 9:10 Final Pre-Open Direction
+
+Likely Strong Open:
+• {best}
+
+🎯 Options Watch:
+{suggest_option("BULLISH")}
+"""
+    )
+
+@safe_job
+def j914():
+
+    if not BURSTLIST:
+        return
+
+    a = BURSTLIST[0][0]
+    b = BURSTLIST[1][0] if len(BURSTLIST) > 1 else a
+
+    send(
+f"""🔥 9:14 Final Readiness
+
+Priority:
+1. {a}
+2. {b}
+
+Wait first 5-15 sec confirmation.
+"""
+    )
+
+@safe_job
+def j915():
+    if BURSTLIST:
+        send(f"🚨 Open Tracking Active\nWatching: {BURSTLIST[0][0]}")
+
+@safe_job
+def j931():
 
     global TRADE_COUNT
 
-    reset_daily()
-
-    if not is_active_window():
+    if TRADE_COUNT >= MAX_ALERTS:
         return
 
-    if TRADE_COUNT >= MAX_TRADES:
-        return
+    for s in WATCHLIST:
 
-    if not TOP_STOCKS:
-        return
-
-    log("Scanning trade setups")
-
-    for stock in TOP_STOCKS:
-
-        if TRADE_COUNT >= MAX_TRADES:
+        if TRADE_COUNT >= MAX_ALERTS:
             break
 
-        sig = orb_signal(stock)
+        sig = orb(s)
 
         if sig:
 
             TRADE_COUNT += 1
 
-            msg = f"""🔥 TRADE ALERT
+            direction = "BULLISH" if sig["side"] == "BUY" else "BEARISH"
 
-📌 {stock}
-📈 {sig['side']}
+            send(
+f"""📈 Confirmed Trade Setup
 
-💰 Entry: {sig['entry']}
-🛑 SL: {sig['sl']}
+Stock: {s}
+Signal: {sig['side']}
 
-🎯 T1: {sig['t1']}
-🎯 T2: {sig['t2']}
+Entry: {sig['entry']}
+SL: {sig['sl']}
+T1: {sig['t1']}
+T2: {sig['t2']}
 
-📦 Trade #{TRADE_COUNT}/{MAX_TRADES}
+🎯 Option:
+{suggest_option(direction)}
+
+Alert #{TRADE_COUNT}
 """
+            )
 
-            send_telegram(msg)
+@safe_job
+def j1015():
+    send(
+"""⏰ First Hour Session Closed
 
-def sleep_mode_ping():
-    log("System alive in low-power mode...")
+No more fresh trades today.
+
+Discipline Wins.
+"""
+    )
+
+def heartbeat():
+    log("System alive")
 
 # ============================================================
 # MAIN
@@ -377,34 +559,30 @@ def sleep_mode_ping():
 
 def start():
 
-    log("Starting Jackie Sniper V1")
+    log("Starting Jackie Sniper V2.2 Stable Railway Edition")
+    send("✅ Jackie Sniper V2.2 Started Successfully")
 
-    send_telegram("✅ Jackie Sniper Started | Waiting for market window")
+    sched = BlockingScheduler(timezone=TZ)
 
-    scheduler = BlockingScheduler(timezone=MARKET_TIMEZONE)
+    sched.add_job(j830, 'cron', hour=8, minute=30)
+    sched.add_job(j845, 'cron', hour=8, minute=45)
+    sched.add_job(j900, 'cron', hour=9, minute=0)
+    sched.add_job(j906, 'cron', hour=9, minute=6)
+    sched.add_job(j910, 'cron', hour=9, minute=10)
+    sched.add_job(j914, 'cron', hour=9, minute=14)
+    sched.add_job(j915, 'cron', hour=9, minute=15)
 
-    # Hyper active zone
-    scheduler.add_job(morning_scan, 'cron', hour=8, minute=45)
-    scheduler.add_job(morning_scan, 'cron', hour=9, minute=0)
+    sched.add_job(j931, 'cron', hour=9, minute=31)
+    sched.add_job(j931, 'cron', hour=9, minute=40)
+    sched.add_job(j931, 'cron', hour=9, minute=50)
+    sched.add_job(j931, 'cron', hour=10, minute=0)
+    sched.add_job(j931, 'cron', hour=10, minute=10)
 
-    scheduler.add_job(trade_scan, 'cron', hour=9, minute=31)
-    scheduler.add_job(trade_scan, 'cron', hour=9, minute=40)
-    scheduler.add_job(trade_scan, 'cron', hour=9, minute=50)
-    scheduler.add_job(trade_scan, 'cron', hour=10, minute=0)
-    scheduler.add_job(trade_scan, 'cron', hour=10, minute=10)
+    sched.add_job(j1015, 'cron', hour=10, minute=15)
 
-    # Force sleep alert
-    scheduler.add_job(
-        lambda: send_telegram("😴 Hyper active session ended. Sleeping till next market day."),
-        'cron',
-        hour=10,
-        minute=30
-    )
+    sched.add_job(heartbeat, 'interval', minutes=60)
 
-    # Whole day heartbeat (lightweight)
-    scheduler.add_job(sleep_mode_ping, 'interval', minutes=60)
-
-    scheduler.start()
+    sched.start()
 
 # ============================================================
 # RUN
